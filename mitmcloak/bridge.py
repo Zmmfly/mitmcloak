@@ -21,11 +21,14 @@ from mitmproxy import types as mtypes
 
 from . import capture, headers as hdrs, options as opts_mod
 from .catalogue import Catalogue
+from .har import HarCaptureExport
+from .h2_observer import H2CaptureObserver
 from .identify import BaseIdentifier, probe_fixture, supports_raw_client_hello
 from .mirror import (
     ClientProfile, MirrorRegistry, base_for_user_agent, refine_platform,
 )
 from .resolve import Resolver, session_key
+from .recording import FlowRecorder
 from .sessions import SessionPool, build_session, enforce_required_flags
 
 logger = logging.getLogger(__name__)
@@ -76,6 +79,11 @@ class Bridge:
         self.mirror = MirrorRegistry()
         self.identifier = BaseIdentifier()
         self.catalogue = Catalogue()
+        self.recorder = FlowRecorder()
+        self.har_export = HarCaptureExport()
+        self.h2_observer = H2CaptureObserver(
+            self._record_h2, enabled=lambda: ctx.options.mitmcloak_capture,
+        )
         self.resolver = Resolver()
         self.resolver.session_factory = session
 
@@ -109,6 +117,8 @@ class Bridge:
         opts_mod.register(loader)
 
     def configure(self, updated) -> None:
+        if "mitmcloak_capture" in updated and not ctx.options.mitmcloak_capture:
+            self.recorder.clear()
         if "mitmcloak_rule" in updated or "mitmcloak_bypass" in updated:
             try:
                 self.resolver.configure(ctx.options.mitmcloak_rule, ctx.options.mitmcloak_bypass)
@@ -145,6 +155,16 @@ class Bridge:
     # ---------------------------------------------------------------- lifecycle
 
     def running(self) -> None:
+        # Script addons normally run before mitmproxy selects the next protocol
+        # layer. A late observer can sample the selected H2 layer across fragmented
+        # reads, without replacing the HTTP implementation or changing its stack.
+        if ctx.master.addons.get(self.h2_observer.name) is None:
+            ctx.master.addons.add(self.h2_observer)
+        if not self.har_export.install(ctx.master.addons.get("savehar")):
+            logger.warning(
+                "mitmcloak: HAR capture extension unavailable; native flow downloads "
+                "still retain captured fingerprints and ClientHello metadata"
+            )
         # connection_strategy defaults to eager, which opens the upstream TLS
         # connection before the request hook fires. That leaks a Python ClientHello to
         # the origin even though the request itself goes out through httpcloak, which
@@ -239,6 +259,14 @@ class Bridge:
             pass
 
     def done(self) -> None:
+        self.h2_observer.deactivate()
+        if ctx.master.addons.get(self.h2_observer.name) is self.h2_observer:
+            ctx.master.addons.remove(self.h2_observer)
+        # Scripts can receive done before SaveHar during shutdown. Leave the HAR
+        # extension installed for its final hardump; undo it on script unload.
+        if not ctx.master.should_exit.is_set():
+            self.har_export.uninstall()
+        self.recorder.clear()
         written = self.catalogue.flush(self._base_for_identity)
         if written:
             logger.info(
@@ -297,6 +325,14 @@ class Bridge:
         self.stats["captured_hellos"] += 1
         self.catalogue.note_hello(info)
         conn_id = data.context.client.id
+        if ctx.options.mitmcloak_capture:
+            transport = (
+                "quic" if data.context.client.transport_protocol == "udp" else "tcp"
+            )
+            try:
+                self.recorder.hello(conn_id, info, transport)
+            except Exception as exc:                   # noqa: BLE001
+                logger.warning("mitmcloak: could not record ClientHello: %s", exc)
         profile = self._profiles.get(conn_id)
         if profile is None:
             profile = ClientProfile(hello=info)
@@ -321,12 +357,24 @@ class Bridge:
             return
         if preface is None:
             return
-        profile = self._profiles.get(data.context.client.id)
-        if profile is None or profile.h2 is not None:
+        self._record_h2(data.context.client.id, preface)
+
+    def _record_h2(self, conn_id: str, preface: capture.H2Preface) -> None:
+        if ctx.options.mitmcloak_capture:
+            try:
+                self.recorder.http2(conn_id, preface)
+            except Exception as exc:                   # noqa: BLE001
+                logger.warning("mitmcloak: could not record HTTP/2 preface: %s", exc)
+        profile = self._profiles.get(conn_id)
+        if profile is None:
             return
+        if profile.h2 is not None and profile.h2.complete:
+            return
+        first = profile.h2 is None
         profile.h2 = preface
         self.catalogue.note_h2(profile.hello.stable_id, preface)
-        self.stats["captured_h2"] += 1
+        if first:
+            self.stats["captured_h2"] += 1
 
     def tls_failed_client(self, data) -> None:
         """The client rejected our certificate. Its fingerprint is still ours.
@@ -348,6 +396,7 @@ class Bridge:
             )
 
     def client_disconnected(self, client) -> None:
+        self.recorder.disconnect(client.id)
         profile = self._profiles.pop(client.id, None)
         self._presets_for_conn.pop(client.id, None)
         made_request = client.id in self._requested
@@ -376,7 +425,23 @@ class Bridge:
 
     # -------------------------------------------------------------- the bridge
 
+    def requestheaders(self, flow: http.HTTPFlow) -> None:
+        # Capture before any response, bypass, WebSocket upgrade, oversized body or
+        # upstream error. Requests on the same H2 connection share observations,
+        # but keep separate snapshots in their exported records.
+        if ctx.options.mitmcloak_capture:
+            self.recorder.attach(flow)
+
+    def response(self, flow: http.HTTPFlow) -> None:
+        if ctx.options.mitmcloak_capture:
+            self.recorder.attach(flow)
+
+    def error(self, flow: http.HTTPFlow) -> None:
+        if ctx.options.mitmcloak_capture:
+            self.recorder.attach(flow)
+
     async def request(self, flow: http.HTTPFlow) -> None:
+        self.requestheaders(flow)
         if flow.response is not None:
             return                                     # another addon already answered
         if not flow.live:

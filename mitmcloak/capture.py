@@ -26,8 +26,12 @@ _REPR_NEVER = "never"
 
 
 def is_grease(value: int) -> bool:
-    """RFC 8701 GREASE values are 0x?a?a with both nibbles equal."""
-    return (value & 0x0F0F) == 0x0A0A
+    """Only the sixteen reserved RFC 8701 values, 0x0a0a through 0xfafa."""
+    return (
+        0 <= value <= 0xFFFF
+        and (value >> 8) == (value & 0xFF)
+        and (value & 0x0F) == 0x0A
+    )
 
 
 def _u16_list(buf: bytes) -> list[int]:
@@ -39,7 +43,11 @@ class ClientHelloInfo:
     """What a single observed ClientHello tells us."""
 
     raw: bytes
-    """The full TLS record, exactly as it went past. This is what httpcloak replays."""
+    """The captured ClientHello wrapped in a TLS record by mitmproxy.
+
+    The record and handshake headers are reconstructed by ``raw_bytes``. This is
+    enough to replay the hello, but does not preserve wire record fragmentation.
+    """
 
     ja3: str
     """Human-readable form. Not used for replay, only for display and hashing."""
@@ -64,6 +72,10 @@ class ClientHelloInfo:
     has_psk: bool = False
     """Extension 41. A hello carrying it is a resumption, not a fresh connection."""
     sni: str | None = None
+    alpn_bytes: list[bytes] = field(default_factory=list)
+    """Original protocol IDs: JA4 must also handle non-ASCII ALPN bytes."""
+    extension_types: tuple[int, ...] = ()
+    """All extension IDs in captured order, including GREASE, for inspection."""
 
     @property
     def raw_b64(self) -> str:
@@ -134,39 +146,63 @@ def parse_client_hello(raw: bytes, sni: str | None = None) -> ClientHelloInfo:
 
     Raises ValueError on anything that is not a ClientHello record.
     """
-    if len(raw) < 6 or raw[0] != 0x16:
+    if len(raw) < 9 or raw[0] != 0x16:
         raise ValueError("not a TLS handshake record")
+
+    record_length = int.from_bytes(raw[3:5], "big")
+    if record_length != len(raw) - 5:
+        raise ValueError("invalid or truncated TLS record")
+    handshake_length = int.from_bytes(raw[6:9], "big")
+    if handshake_length != record_length - 4:
+        raise ValueError("invalid or truncated ClientHello")
 
     # Skip record header (5) + handshake header (4) + client_version (2) + random (32).
     body = raw[5:]
-    if len(body) < 38 or body[0] != 0x01:
+    if len(body) < 42 or body[0] != 0x01:
         raise ValueError("not a ClientHello")
+
+    def require(offset: int, length: int) -> None:
+        if offset + length > len(body):
+            raise ValueError("truncated ClientHello vector")
+
     version = struct.unpack("!H", body[4:6])[0]
     pos = 6 + 32
     session_len = body[pos]
     pos += 1 + session_len
+    require(pos, 2)
     cipher_len = struct.unpack("!H", body[pos:pos + 2])[0]
     pos += 2
+    require(pos, cipher_len + 1)
+    if cipher_len % 2:
+        raise ValueError("odd ClientHello cipher list length")
     ciphers = _u16_list(body[pos:pos + cipher_len])
     pos += cipher_len
     comp_len = body[pos]
     pos += 1 + comp_len
+    require(pos, 0)
 
     info_kwargs: dict[str, Any] = {}
     ext_order: list[int] = []
+    all_ext_types: list[int] = []
     curves: list[int] = []
     point_formats: list[int] = []
     grease_seen = any(is_grease(c) for c in ciphers)
 
-    if pos + 2 <= len(body):
+    if pos < len(body):
+        require(pos, 2)
         ext_total = struct.unpack("!H", body[pos:pos + 2])[0]
         pos += 2
-        end = min(pos + ext_total, len(body))
-        while pos + 4 <= end:
+        end = pos + ext_total
+        if end != len(body):
+            raise ValueError("invalid ClientHello extension list length")
+        while pos < end:
+            require(pos, 4)
             etype = struct.unpack("!H", body[pos:pos + 2])[0]
             elen = struct.unpack("!H", body[pos + 2:pos + 4])[0]
+            require(pos + 4, elen)
             edata = body[pos + 4:pos + 4 + elen]
             pos += 4 + elen
+            all_ext_types.append(etype)
             if is_grease(etype):
                 grease_seen = True
                 continue
@@ -188,6 +224,7 @@ def parse_client_hello(raw: bytes, sni: str | None = None) -> ClientHelloInfo:
         has_grease=grease_seen,
         has_psk=41 in ext_order,
         sni=sni,
+        extension_types=tuple(all_ext_types),
         **info_kwargs,
     )
 
@@ -204,12 +241,19 @@ def _read_extension(etype, data, curves, point_formats, out) -> None:
         out["signature_algorithms"] = _u16_list(data[2:2 + n])
     elif etype == 16 and len(data) >= 2:                     # ALPN
         n = struct.unpack("!H", data[0:2])[0]
-        blob, p, names = data[2:2 + n], 0, []
+        if n != len(data) - 2:
+            raise ValueError("invalid ALPN protocol list length")
+        blob, p, names, raw_names = data[2:2 + n], 0, [], []
         while p < len(blob):
             ln = blob[p]
-            names.append(blob[p + 1:p + 1 + ln].decode("ascii", "replace"))
+            if p + 1 + ln > len(blob):
+                raise ValueError("truncated ALPN protocol ID")
+            protocol = blob[p + 1:p + 1 + ln]
+            raw_names.append(protocol)
+            names.append(protocol.decode("ascii", "replace"))
             p += 1 + ln
         out["alpn"] = names
+        out["alpn_bytes"] = raw_names
     elif etype == 27 and len(data) >= 1:                     # compress_certificate
         out["cert_compression"] = [
             _CERT_COMP.get(a, str(a)) for a in _u16_list(data[1:1 + data[0]])
@@ -234,63 +278,205 @@ def _read_extension(etype, data, curves, point_formats, out) -> None:
 
 @dataclass
 class H2Preface:
-    """The client's HTTP/2 opening, which is three quarters of the Akamai fingerprint."""
+    """Observed HTTP/2 initialization, through the first request header block.
+
+    A next_layer hook may only see part of this opening. Keep the observed fields
+    even then, but never advertise a complete fingerprint for an incomplete sample.
+    The first four fields retain their original order for existing callers.
+    """
 
     settings: list[tuple[int, int]] = field(default_factory=list)
     window_update: int | None = None
     pseudo_order: list[str] | None = None
     priority_frames: int = 0
+    priorities: list[tuple[int, int, int, int]] = field(default_factory=list)
+    connection_window_updates: list[int] = field(default_factory=list)
+    headers_priority: tuple[int, int, int, int] | None = None
+    first_headers_stream_id: int | None = None
+    settings_observed: bool = False
+    headers_complete: bool = False
+    incomplete_reason: str | None = "first_headers_not_observed"
+    raw: bytes = b""
+
+    @property
+    def complete(self) -> bool:
+        return bool(self.settings_observed and self.headers_complete
+                    and self.pseudo_order is not None and self.incomplete_reason is None)
 
     @property
     def akamai(self) -> str:
-        """Display form. The preset is built from the discrete fields, not this."""
+        """Display form; callers exporting fingerprints must check ``complete``.
+
+        P is the ordered list of PRIORITY tuples, not a count of those frames.
+        HEADERS priority is retained separately and is not part of that list.
+        """
         s = ";".join(f"{k}:{v}" for k, v in self.settings)
-        pseudo = ",".join(p[1] for p in (self.pseudo_order or []))
-        return f"{s}|{self.window_update or 0}|{self.priority_frames}|{pseudo}"
+        priorities = ",".join(":".join(str(v) for v in p) for p in self.priorities) or "0"
+        names = {":method": "m", ":authority": "a", ":scheme": "s", ":path": "p"}
+        pseudo = ",".join(names.get(p, p) for p in (self.pseudo_order or []))
+        return f"{s}|{self.window_update or 0}|{priorities}|{pseudo}"
+
+    def to_record(self) -> dict:
+        """JSON-safe facts from this sample, without any inherited preset values."""
+        value = self.akamai if self.complete else None
+
+        def priority_record(p):
+            return dict(zip(("stream_id", "exclusive", "depends_on", "weight"), p))
+
+        return {
+            "capture_complete": self.complete,
+            "incomplete_reason": self.incomplete_reason,
+            "settings": [{"id": k, "value": v} for k, v in self.settings],
+            "settings_order": [k for k, _ in self.settings],
+            "settings_observed": self.settings_observed,
+            "connection_window_update": self.window_update,
+            "connection_window_updates": list(self.connection_window_updates),
+            "priorities": [priority_record(p) for p in self.priorities],
+            "headers_priority": (priority_record(self.headers_priority)
+                                 if self.headers_priority is not None else None),
+            "pseudo_header_order": (list(self.pseudo_order)
+                                    if self.pseudo_order is not None else None),
+            "first_headers_stream_id": self.first_headers_stream_id,
+            "raw_preface_base64": base64.b64encode(self.raw).decode("ascii"),
+            "raw_length": len(self.raw),
+            "raw_scope": "client connection preface through first HEADERS/CONTINUATION block; "
+                         "may be partial, excludes later traffic",
+            "akamai": value,
+            "akamai_hash": (hashlib.md5(value.encode("ascii"), usedforsecurity=False).hexdigest()
+                            if value is not None else None),
+        }
+
+
+# A capture is diagnostic metadata, not an unbounded copy of application traffic.
+H2_CAPTURE_LIMIT = 256 * 1024
+
+
+def _priority_tuple(stream_id: int, body: bytes) -> tuple[int, int, int, int]:
+    dependency = int.from_bytes(body[:4], "big")
+    return stream_id, dependency >> 31, dependency & 0x7FFFFFFF, body[4] + 1
 
 
 def parse_h2_preface(buf: bytes) -> H2Preface | None:
-    """Parse the client's H2 preface out of a raw buffer.
+    """Parse the observed opening, stopping at the first complete header block.
 
     Returns None when the buffer does not start with the connection preface, which is
     the normal case for HTTP/1.1 clients and for the pre-TLS next_layer calls.
+    An incomplete buffer still returns the fields seen so far, explicitly marked
+    partial. Calling this again with a larger buffer can complete the observation.
     """
     if not buf.startswith(H2_PREFACE):
         return None
     out = H2Preface()
+    capped = len(buf) > H2_CAPTURE_LIMIT
+    buf = buf[:H2_CAPTURE_LIMIT]
     pos = len(H2_PREFACE)
-    header_block = b""
-    while pos + 9 <= len(buf):
+    header_block = bytearray()
+    continuation_stream: int | None = None
+    observed_end = len(H2_PREFACE)
+    while pos < len(buf):
+        if pos + 9 > len(buf):
+            out.incomplete_reason = "truncated_frame_header"
+            observed_end = len(buf)
+            break
         length = int.from_bytes(buf[pos:pos + 3], "big")
         ftype = buf[pos + 3]
         flags = buf[pos + 4]
         stream_id = struct.unpack("!I", buf[pos + 5:pos + 9])[0] & 0x7FFFFFFF
         body = buf[pos + 9:pos + 9 + length]
         if len(body) < length:
-            break                                    # frame truncated, stop cleanly
-        if ftype == 0x04:                            # SETTINGS
-            for i in range(0, length - 5, 6):
-                out.settings.append((
-                    struct.unpack("!H", body[i:i + 2])[0],
-                    struct.unpack("!I", body[i + 2:i + 6])[0],
-                ))
-        elif ftype == 0x08 and length == 4 and stream_id == 0:
-            # Connection-level only. A stream-level WINDOW_UPDATE read as the
-            # connection one silently produces the wrong Akamai string.
-            out.window_update = struct.unpack("!I", body)[0] & 0x7FFFFFFF
-        elif ftype == 0x02:                          # PRIORITY
-            out.priority_frames += 1
-        elif ftype == 0x01 and not header_block:     # first HEADERS
-            block = body
-            if flags & 0x08 and block:               # PADDED
-                block = block[1 + block[0]:]
-            if flags & 0x20:                         # PRIORITY
-                block = block[5:]
-            header_block = block
+            out.incomplete_reason = "truncated_frame_payload"
+            observed_end = len(buf)
+            break
         pos += 9 + length
+        observed_end = pos
+        if continuation_stream is not None:
+            if ftype != 0x09 or stream_id != continuation_stream:
+                out.incomplete_reason = "invalid_continuation_sequence"
+                break
+            header_block.extend(body)
+            if flags & 0x04:                         # END_HEADERS
+                out.headers_complete = True
+                observed_end = pos
+                break
+            continue
+        if ftype == 0x04:                            # SETTINGS
+            if stream_id or length % 6 or (flags & 0x01 and length):
+                out.incomplete_reason = "invalid_settings_frame"
+                break
+            if not flags & 0x01 and not out.settings_observed:
+                out.settings = [
+                    (int.from_bytes(body[i:i + 2], "big"),
+                     int.from_bytes(body[i + 2:i + 6], "big"))
+                    for i in range(0, length, 6)
+                ]
+                out.settings_observed = True
+        elif ftype == 0x08:                          # WINDOW_UPDATE
+            if length != 4 or not int.from_bytes(body, "big") & 0x7FFFFFFF:
+                out.incomplete_reason = "invalid_window_update_frame"
+                break
+            if stream_id == 0:
+                increment = int.from_bytes(body, "big") & 0x7FFFFFFF
+                out.connection_window_updates.append(increment)
+                if out.window_update is None:
+                    out.window_update = increment
+        elif ftype == 0x02:                          # PRIORITY
+            if length != 5 or stream_id == 0:
+                out.incomplete_reason = "invalid_priority_frame"
+                break
+            out.priorities.append(_priority_tuple(stream_id, body))
+            out.priority_frames += 1
+        elif ftype == 0x01:                          # first HEADERS
+            if stream_id == 0:
+                out.incomplete_reason = "invalid_headers_stream"
+                break
+            out.first_headers_stream_id = stream_id
+            block = body
+            if flags & 0x08:                         # PADDED
+                if not block or block[0] >= len(block):
+                    out.incomplete_reason = "invalid_headers_padding"
+                    break
+                padding = block[0]
+                # Pad length is at the front; the padding itself is at the end.
+                block = block[1:len(block) - padding]
+            if flags & 0x20:                         # PRIORITY
+                if len(block) < 5:
+                    out.incomplete_reason = "truncated_headers_priority"
+                    break
+                out.headers_priority = _priority_tuple(stream_id, block[:5])
+                block = block[5:]
+            header_block.extend(block)
+            if flags & 0x04:                         # END_HEADERS
+                out.headers_complete = True
+                observed_end = pos
+                break
+            continuation_stream = stream_id
+            out.incomplete_reason = "continuation_not_observed"
+        elif ftype == 0x09:
+            out.incomplete_reason = "unexpected_continuation"
+            break
+        elif ftype == 0x00:
+            out.incomplete_reason = "data_before_first_headers"
+            # Do not preserve request body data as part of the connection opening.
+            observed_end = pos - 9 - length
+            break
 
-    if header_block:
-        out.pseudo_order = _pseudo_order(header_block)
+    out.raw = buf[:observed_end]
+    if out.headers_complete:
+        out.pseudo_order = _pseudo_order(bytes(header_block))
+        if not out.settings_observed:
+            out.incomplete_reason = "initial_settings_not_observed"
+        elif out.pseudo_order is None:
+            out.incomplete_reason = "first_headers_decode_failed"
+        elif any(p not in {":method", ":authority", ":scheme", ":path"}
+                 for p in out.pseudo_order):
+            out.incomplete_reason = "unsupported_pseudo_header"
+        else:
+            out.incomplete_reason = None
+    elif capped and observed_end == len(buf) and out.incomplete_reason in {
+        "first_headers_not_observed", "continuation_not_observed",
+        "truncated_frame_header", "truncated_frame_payload",
+    }:
+        out.incomplete_reason = "capture_limit_reached"
     return out
 
 
@@ -305,9 +491,9 @@ def _pseudo_order(block: bytes) -> list[str] | None:
         import hpack
 
         decoded = hpack.Decoder().decode(block, raw=True)
+        order = [k.decode("ascii") for k, _ in decoded if k.startswith(b":")]
     except Exception:
         return None
-    order = [k.decode() for k, _ in decoded if k.startswith(b":")]
     return order or None
 
 

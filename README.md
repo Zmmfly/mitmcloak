@@ -17,6 +17,48 @@ and the origin sees a browser that handshakes like a Python script.
 
 <br>
 
+## Capture exports in this fork
+
+This fork records the **observed client connection**, independently of the preset
+used upstream. Recording is enabled by default (`mitmcloak_capture=true`). Each
+HTTP flow carries `metadata["mitmcloak_capture"]`, so **mitmweb → File → Save**
+downloads a self-contained native flow file with:
+
+- JA3 and JA3N strings and MD5 hashes; JA4 and its unhashed `ja4_r` form.
+- The inputs used to compute them, including TLS versions, cipher suites,
+  extension order, groups, signature algorithms and ALPN.
+- The original ClientHello body, Base64-encoded inside a clearly labelled
+  synthetic TLS record, and its capture timestamp.
+- Observed HTTP/2 settings, priorities, window updates and pseudo-header order.
+  A complete opening also includes the Akamai string and MD5 hash; incomplete
+  observations explicitly have no Akamai fingerprint.
+
+Standard `save.har` / `hardump` exports include the same data in each HAR entry's
+`_mitmcloak_capture` extension. Native downloads work without a separate catalogue
+directory. Different connections retain their own ClientHellos even when their
+normalized fingerprints match. Existing `metadata["mitmcloak"]` routing data is
+unchanged.
+
+Install this fork instead of the upstream PyPI package:
+
+```bash
+python -m pip install --upgrade 'git+https://github.com/Zmmfly/mitmcloak.git'
+python -m mitmcloak install
+mitmweb
+```
+
+See [抓包导出说明（中文）](docs/capture-export.md) for the schema, reading saved
+files and the distinction between native Web downloads and HAR exports.
+
+The capture describes **client → proxy**, not a measurement of httpcloak's
+upstream handshake. ServerHello, JA3S and other JA4+ methods are not captured.
+mitmproxy supplies a reconstructed TLS record header; this export is not a PCAP
+and does not preserve TCP packet boundaries. Only Hello messages delivered by
+mitmproxy's `tls_clienthello` hook can be recorded. A connection that never creates
+an HTTP flow still requires the existing catalogue feature for standalone capture.
+
+---
+
 ## Results
 
 Headless Chromium fetching the same page, three ways. One line of difference in how
@@ -257,6 +299,7 @@ mitmdump --set mitmcloak_preset=chrome-151-windows \
 | `mitmcloak_ja3` / `mitmcloak_akamai` | | one-off fingerprint overrides |
 | `mitmcloak_tcp_ttl` / `_mss` / `_window_size` | | TCP/IP knobs |
 | `mitmcloak_catalogue_dir` | | record every fingerprint seen, used or not |
+| `mitmcloak_capture` | `true` | attach observed client fingerprints and ClientHello to each flow and its exports |
 | `mitmcloak_identify_by_tls` | `true` | pick a mirrored client's base from its TLS stack, falling back to the User-Agent |
 | `mitmcloak_timeout` | `30` | upstream request timeout, seconds |
 | `mitmcloak_verify` | `true` | verify upstream certificates |
@@ -360,7 +403,10 @@ mitmcloak.stats                   counters, including what was not bridged
 ```
 
 Bridged flows carry a `mitmcloak` entry in their metadata (preset, route, upstream
-protocol, timing), so `~meta` filters on it and mitmweb shows it.
+protocol, timing), which supports `~meta` filters and native flow exports. This
+fork also records `mitmcloak_capture`; see the capture-export section above.
+Stock mitmweb versions do not necessarily display arbitrary metadata in a detail
+panel, even though their native downloads preserve it.
 
 </details>
 

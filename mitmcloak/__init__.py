@@ -11,4 +11,4 @@ client that actually made the request.
 from .bridge import Bridge
 
 __all__ = ["Bridge", "__version__"]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

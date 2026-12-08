@@ -75,6 +75,11 @@ def register(loader) -> None:
         "proxy watched go past can be turned into a preset later.",
     )
     loader.add_option(
+        "mitmcloak_capture", bool, True,
+        "Record observed client TLS/HTTP2 fingerprints and the ClientHello in each "
+        "flow's metadata, including native mitmweb downloads and HAR exports.",
+    )
+    loader.add_option(
         "mitmcloak_identify_by_tls", bool, True,
         "Choose a mirrored client's base preset by matching its TLS stack against the "
         "built-in presets, falling back to the User-Agent. Apps and system agents "
